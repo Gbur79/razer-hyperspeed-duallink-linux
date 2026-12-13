@@ -1,0 +1,3 @@
+# Grant desktop session user access ONLY to the Razer HyperSpeed DualLink control
+# feature-report interface (02), never to keyboard/input hidraw nodes (00/01/03/04).
+ACTION=="add|change", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0290", ATTRS{bInterfaceNumber}=="02", TAG+="uaccess"
