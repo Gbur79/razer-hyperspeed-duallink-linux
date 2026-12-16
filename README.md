@@ -31,7 +31,7 @@ When a Razer HyperSpeed Multi-Device dongle (e.g., Razer DeathStalker V2 Pro Wir
 2. **Bit-7 `transaction_id` Routing:** Individual commands (`GET_BATTERY`, `GET_SERIAL`, `GET_POLLING_RATE`, `GET_DPI_XY`, etc.) are routed to the primary keyboard or the paired secondary mouse using **bit 7 (`0x80`) of `transaction_id` (frame byte `[1]`)**:
    * **Master / Keyboard:** `0x80 | (seq % 31)` (`0x80..0x9E`; static/legacy slot `0x9F`)
    * **Slave / Paired Mouse:** `seq % 31` (`0x00..0x1E`; static/legacy slot `0x1F`)
-3. **Sleep / Power-Off Safety:** `0x00 / 0xBF` reads paired state directly from dongle NVRAM even when the secondary mouse is asleep or switched off (`status == 0`), avoiding unnecessary RF wakeups and distinguishing offline devices from `0%` battery.
+3. **Sleep / Power-Off Safety & Passive Wake Detection:** `0x00 / 0xBF` reads paired state directly from dongle NVRAM even when peripherals are asleep or switched off (`status == 0`), avoiding unnecessary RF wakeups and distinguishing offline/asleep devices from `0%` battery. Polling `0x00 / 0xBF` (e.g., every `60 s`) does **not** reset hardware idle countdowns and tracks sleep/wake transitions for **both** the primary keyboard (`0x0290`) and paired secondary mouse (`0x00B7`), with `0x07 / 0x80` battery telemetry settling immediately (`~26 ms`) on wake.
 
 ---
 
@@ -104,7 +104,10 @@ Before accepting any `GET_REPORT` response, validate:
 ### 3.4 Timing & Concurrency
 * **Pacing:** Wait **`25 ms`** between `SET_REPORT` and `GET_REPORT`, and **`25 ms`** between `BUSY (0x01)` polls.
 * **Mandatory Dongle Serialization:** Keyboard and paired mouse share **one** physical USB control endpoint and half-duplex response slot. All callers querying the dongle must hold a shared lock (e.g., `flock` in userspace or `device->lock` in kernel space).
-* **OpenRazer (`razerkbd`) Coexistence:** When `openrazer-daemon` is running, prefer reading keyboard telemetry from OpenRazer `sysfs` (`/sys/bus/hid/drivers/razerkbd/0003:1532:0290.*/`) and only query `hidraw` for DualLink discovery / secondary mouse commands, with echo validation + bounded retries on `BUSY`/mismatch in case `openrazer-daemon` polls concurrently.
+* **OpenRazer (`razerkbd`) Coexistence:** When `openrazer-daemon` is running, prefer reading keyboard telemetry from OpenRazer `sysfs` (`/sys/bus/hid/drivers/razerkbd/0003:1532:0290.*/`) and only query `hidraw` for DualLink discovery / secondary mouse commands, with echo validation + bounded retries on `BUSY`/mismatch in case `openrazer-daemon` polls concurrently:
+  * **Check `0x00 / 0xBF` first:** Reading `razerkbd/charge_level` issues an uncoordinated USB `tx = 0x9F` `GET_BATTERY` transfer directly to the dongle; always query `0x00 / 0xBF` under `flock` *first* and gate `razerkbd` sysfs reads behind `primary_connected == true` so a sleeping keyboard is not probed when a secondary device wakes.
+  * **Avoid polling `razerkbd/device_serial`:** In OpenRazer `razerkbd_driver.c` (`3.12.4`), `razer_attr_read_device_serial` hardcodes `transaction_id = 0xFF` without checking `response.status`, returning empty strings (`~82%` failure rate in `50`-read testing) while injecting wrong-`tx` frames onto the shared dongle. Key persistent caches by `(vid, pid)` or query `0x00 / 0x82` over locked `hidraw`.
+  * **Avoid `600 s` harmonic phase-lock:** `openrazer-daemon` defaults to `battery_notifier_freq = 600` (`600 s`). Userspace full-poll loops on a fixed `600 s` timer can stay phase-locked with `openrazer-daemon` sysfs bursts; use a non-harmonic full interval (e.g., `613 s`) and tolerate a single transient miss when `0x00 / 0xBF` still reports `connected == true`.
 
 ---
 
@@ -202,6 +205,10 @@ Commands with `cmd_id < 0x80` mutate hardware state (e.g., `0x04/0x05` DPI, `0x0
   * `tx=0x1f` (Mouse): `status=0x02`, `fw=v2.01`, `polling=0x02 (500 Hz)`, `dpi=800x800`, `idle=300 s`, `low_batt=0x55`, `battery=255/255 (100%)`, `charging=0`
 * **Mouse physically switched OFF:**
   * `tx=0x1f` returns `status=0x01` (`BUSY`), empty `serial`, `fw=v0.0`, `battery=0/255` (`0x00/0xBF` still returns `0x00B7` with `status=0`).
+* **Idle Sleep & Wake Timing (`60 s` `0x00/0xBF` heartbeat over `1050 s` zero-input):**
+  * `+300.8 s`: `0x00/0xBF` transitions `0x00B7` `connected: true -> false` (matching mouse `300 s` idle timer).
+  * `+902.4 s`: `0x00/0xBF` transitions `0x0290` `connected: true -> false` (matching keyboard `900 s` idle timer and `razerkbd/charge_level == 0`), proving `60 s` `0x00/0xBF` polls do not reset idle timers.
+  * **Wake settle:** Upon `0x00/0xBF` flipping `false -> true` on input, `0x07/0x80` (`GET_BATTERY`) returned `status=0x02` at `+26 ms` with no settle delay required.
 
 ---
 
