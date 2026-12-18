@@ -1,0 +1,4 @@
+# Grant active desktop session access ONLY to Razer HyperSpeed control/feature interface 02
+# (never keyboard input 00/01/03/04). Note: interface 02 is also the raw mouse HID + Razer
+# feature-report command surface (this PoC sends strictly read-only GET reports 0x80..0x84).
+ACTION=="add|change", SUBSYSTEM=="hidraw", ENV{ID_USB_VENDOR_ID}=="1532", ENV{ID_USB_MODEL_ID}=="0290|0292|00b6|00b7", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"

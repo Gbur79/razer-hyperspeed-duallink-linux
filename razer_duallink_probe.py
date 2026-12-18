@@ -32,6 +32,13 @@ KNOWN_PIDS: Dict[int, str] = {
     0x0292: "Razer DeathStalker V2 Pro (Wired)",
 }
 
+WIRED_TO_WIRELESS_SIBLING: Dict[int, int] = {
+    0x00B6: 0x00B7,
+    0x0292: 0x0290,
+}
+
+LEGACY_DIRECT_TX = 0x1F
+
 POLLING_HZ: Dict[int, int] = {
     1: 1000,
     2: 500,
@@ -150,20 +157,55 @@ def parse_multidevice_status(resp: bytes) -> List[PairedEntry]:
     return out
 
 
+def probe_direct_device(fd: int, pid: int, slot: str) -> None:
+    name = KNOWN_PIDS.get(pid, f"Razer Device (0x{pid:04X})")
+    try:
+        bat = send_cmd(fd, LEGACY_DIRECT_TX, 0x02, 0x07, 0x80)
+        pct = round(bat[9] * 100 / 255)
+        chg = send_cmd(fd, LEGACY_DIRECT_TX, 0x02, 0x07, 0x84)
+        print(f"  [{slot}] {name} (0x{pid:04X}): {pct}% (charging={bool(chg[9])})")
+    except (NotImplementedError, TimeoutError, OSError) as exc:
+        print(f"  [{slot}] {name} (0x{pid:04X}): telemetry unavailable ({exc})")
+
+
 def main() -> None:
     nodes = find_razer_control_hidraw()
     if not nodes:
         print("No Razer control hidraw (interface 02) found.")
         return
 
-    seq = 1
-    for dev_path, dongle_pid in nodes:
-        print(f"=== {dev_path} (dongle PID 0x{dongle_pid:04X}) ===")
-        fd = os.open(dev_path, os.O_RDWR)
+    wired_nodes = [(p, pid) for p, pid in nodes if pid in WIRED_TO_WIRELESS_SIBLING]
+    wireless_nodes = [(p, pid) for p, pid in nodes if pid not in WIRED_TO_WIRELESS_SIBLING]
+    active_wired_siblings = {WIRED_TO_WIRELESS_SIBLING[pid] for _, pid in wired_nodes}
+
+    for dev_path, pid in wired_nodes:
+        print(f"=== {dev_path} (wired PID 0x{pid:04X}) ===")
         try:
-            st_resp = send_cmd(fd, 0x80 | (seq % 31), 0x50, 0x00, 0xBF)
-            seq += 1
-            entries = parse_multidevice_status(st_resp)
+            fd = os.open(dev_path, os.O_RDWR)
+        except OSError as exc:
+            print(f"  [Wired] cannot open {dev_path}: {exc}")
+            continue
+        try:
+            probe_direct_device(fd, pid, "Wired")
+        finally:
+            os.close(fd)
+
+    seq = 1
+    for dev_path, dongle_pid in wireless_nodes:
+        print(f"=== {dev_path} (dongle PID 0x{dongle_pid:04X}) ===")
+        try:
+            fd = os.open(dev_path, os.O_RDWR)
+        except OSError as exc:
+            print(f"  [Dongle] cannot open {dev_path}: {exc}")
+            continue
+        try:
+            try:
+                st_resp = send_cmd(fd, 0x80 | (seq % 31), 0x50, 0x00, 0xBF)
+                seq += 1
+                entries = parse_multidevice_status(st_resp)
+            except (NotImplementedError, TimeoutError):
+                probe_direct_device(fd, dongle_pid, "Direct")
+                continue
 
             try:
                 pr_resp = send_cmd(fd, 0x80 | (seq % 31), 0x03, 0x00, 0xC5)
@@ -177,7 +219,10 @@ def main() -> None:
                 slot = "Primary" if is_primary else "Secondary"
                 name = KNOWN_PIDS.get(e.pid, f"Razer Device (0x{e.pid:04X})")
                 if not e.connected:
-                    print(f"  [{slot}] {name} (0x{e.pid:04X}): OFFLINE / ASLEEP")
+                    if e.pid in active_wired_siblings:
+                        print(f"  [{slot}] {name} (0x{e.pid:04X}): OFFLINE (wired USB sibling active)")
+                    else:
+                        print(f"  [{slot}] {name} (0x{e.pid:04X}): OFFLINE / ASLEEP")
                     continue
 
                 tx = (0x80 | (seq % 31)) if is_primary else (seq % 31)

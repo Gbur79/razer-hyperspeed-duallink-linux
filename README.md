@@ -10,9 +10,11 @@
 
 ## Quick Start (Userspace PoC)
 
-1. Install the interface-pinned `udev` rule (`60-razer-hyperspeed-uaccess.rules`, see Section 2.3):
+1. Install the interface-pinned `udev` rule (`65-razer-hyperspeed-uaccess.rules`, see Section 2.3):
    ```bash
-   sudo cp 60-razer-hyperspeed-uaccess.rules /etc/udev/rules.d/
+   # If upgrading from the earlier 60- rule, remove it first:
+   # sudo rm -f /etc/udev/rules.d/60-razer-hyperspeed-uaccess.rules
+   sudo install -Dm644 65-razer-hyperspeed-uaccess.rules /etc/udev/rules.d/65-razer-hyperspeed-uaccess.rules
    sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw
    ```
 2. Run the read-only Python probe (`razer_duallink_probe.py`, standard library only):
@@ -54,11 +56,16 @@ Never hardcode `/dev/hidraw2`—hotplugging or moving the dongle between machine
 2. Match parent USB interface `bInterfaceNumber == "02"` (and `bInterfaceProtocol != "01"`).
 
 ### 2.3 Least-Privilege `udev` Rule (Keylogger Prevention)
-**Security Warning:** Never grant `TAG+="uaccess"` or `MODE="0666"` broadly to all `hidraw` nodes of `1532:0290`, as that exposes the raw keyboard input interfaces (`00`/`01`/`03`/`04`) to unprivileged desktop processes. Pin strictly to control interface `02` (see [`60-razer-hyperspeed-uaccess.rules`](60-razer-hyperspeed-uaccess.rules)):
+**Security Warning:** Never grant `TAG+="uaccess"` or `MODE="0666"` broadly to all `hidraw` nodes of Razer USB devices, as that exposes the raw keyboard input interfaces (`00`/`01`/`03`/`04`) to unprivileged desktop processes. Pin strictly to control interface `02` using `ENV{ID_USB_*}` properties (see [`65-razer-hyperspeed-uaccess.rules`](65-razer-hyperspeed-uaccess.rules)):
 
 ```udev
-ACTION=="add|change", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0290", ATTRS{bInterfaceNumber}=="02", TAG+="uaccess"
+ACTION=="add|change", SUBSYSTEM=="hidraw", ENV{ID_USB_VENDOR_ID}=="1532", ENV{ID_USB_MODEL_ID}=="0290|0292|00b6|00b7", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"
 ```
+
+* **Why `65-` + `ENV{ID_USB_*}` instead of `60-` + `ATTRS{...}`:**
+  * In `udev`, `ATTRS{idVendor}`/`ATTRS{idProduct}` belong to the parent `usb_device`, whereas `ATTRS{bInterfaceNumber}` belongs to `usb_interface`—mixing `ATTRS{}` keys from two different parent sysfs devices in one rule does not match reliably.
+  * Ordering at `65-` ensures `60-usb_id.rules` has already populated `ID_USB_VENDOR_ID`, `ID_USB_MODEL_ID`, and `ID_USB_INTERFACE_NUM`.
+  * Interface `02` is both the raw mouse HID interface and the Razer Protocol 2.5 feature-report command surface, so covering wireless (`0290`, `00b7`) and wired (`0292`, `00b6`) PIDs allows seamless wired/wireless telemetry fallback.
 
 ---
 
@@ -116,9 +123,10 @@ Before accepting any `GET_REPORT` response, validate:
 | Target | `transaction_id` Formula | Effective Range | Bit 7 (`0x80`) |
 |---|---|---|---|
 | **Master / Primary (Keyboard)** | `0x80 \| (seq % 31)` | `0x80..0x9E` *(static/legacy: `0x9F`)* | **Set (`1`)** |
-| **Slave / Secondary (Mouse)** | `seq % 31` | `0x00..0x1E` *(static/legacy: `0x1F`)* | **Cleared (`0`)** |
+| **Slave / Secondary / Wired USB** | `seq % 31` | `0x00..0x1E` *(static/legacy: `0x1F`)* | **Cleared (`0`)** |
 
 * Increment `seq` (`0..30` wrapping) on every request so stale responses in the dongle buffer cannot match `resp[1] == req[1]`.
+* *Wired USB mode (`0x0292`, `0x00B6`) & standalone single-device receivers:* `0x00/0xBF` (`GET_MULTIDEVICE_STATUS_V2`) is DualLink-dongle-specific and is **not** required/supported on wired nodes. Query `0x07/0x80` (`GET_BATTERY`) and `0x07/0x84` (`GET_CHARGING`) directly using legacy `tx = 0x1F` (or read OpenRazer `razerkbd`/`razermouse` sysfs when bound).
 * *Exception:* Pairing-mode commands (`0x00/0x41` and `0x00/0x46`) invert bit 7.
 
 ---
@@ -132,11 +140,13 @@ Before accepting any `GET_REPORT` response, validate:
 | `GET_MULTIDEVICE_STATUS_V2` | `[0x50, 0x00, 0xBF]` (`crc=0xEF`) | Master (`0x80..0x9F`) | 80 zero bytes | `frame[8]`: `count` (`N`, clamp `<= min(26, (data_size - 1) / 3)`); then `3B` entries at `frame[9..]`: `[status (0=asleep/off, 1=connected), pid_hi, pid_lo]` |
 | `GET_MULTIDEVICE_PRIMARY` | `[0x03, 0x00, 0xC5]` (`crc=0xC6`) | Master (`0x80..0x9F`) | 3 zero bytes | `frame[8]`: `type` (`0=Reserved, 1=Mouse, 2=Keyboard, 3=Headset, 4..7=GameController1..4`); `frame[9..11]`: `uint16 BE productId` |
 
-**Secondary Device Resolution Logic:**
-1. Query `0x00/0xBF` -> list of `(connected: bool, pid: u16)`.
-2. Query `0x00/0xC5` -> `(primary_type, primary_pid)` (if `0x05` Not Supported, fall back to USB `sysfs idProduct`).
-3. Secondary paired devices = entries where `entry.pid != primary.pid`.
-4. **Sleep/Off Gate:** Only issue slave RF queries (`0x00..0x1F`) when `0x00/0xBF` reports `connected == true` (`status == 1`).
+**Secondary Device Resolution & Mixed-Mode Deduplication:**
+1. Probe any direct wired Razer PIDs (`0x0292`, `0x00B6`) via OpenRazer `razerkbd`/`razermouse` sysfs or direct `tx = 0x1F` `hidraw` queries (skipping `0x00/0xBF`).
+2. On DualLink dongles (`0x0290`), query `0x00/0xBF` -> list of `(connected: bool, pid: u16)`.
+3. Query `0x00/0xC5` -> `(primary_type, primary_pid)` (if `0x05` Not Supported, fall back to USB `sysfs idProduct`).
+4. Secondary paired devices = entries where `entry.pid != primary.pid`.
+5. **Mixed-Mode Ghost Deduplication:** When a device is plugged in via wired USB (`0x0292` or `0x00B6`) while the `0x0290` dongle remains connected, `0x00/0xBF` continues reporting its wireless sibling (`0x0290` or `0x00B7`) as `status == 0` (`OFFLINE / ASLEEP`). Tools should deduplicate offline wireless entries whose wired sibling (`0x0292 -> 0x0290`, `0x00B6 -> 0x00B7`) is actively reporting over USB.
+6. **Sleep/Off Gate:** Only issue slave RF queries (`0x00..0x1F`) when `0x00/0xBF` reports `connected == true` (`status == 1`).
 
 ### 5.2 Per-Device Identification, Power & Telemetry Commands
 
